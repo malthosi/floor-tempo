@@ -132,7 +132,7 @@ input[type=range]{width:100%;accent-color:var(--teal);height:32px}
 </head>
 <body>
 <header class="top"><h1 id="vt">Library</h1><button class="act" id="importBtn">Import</button></header>
-<input type="file" id="file" accept="audio/*,.mp3,.m4a,.aac,.wav,.flac,.aif,.aiff" multiple hidden>
+<input type="file" id="file" accept=".mp3,.m4a,.aac,.wav,.aif,.aiff,.flac,.caf,audio/mpeg,audio/mp4,audio/x-m4a,audio/aac,audio/wav,audio/x-wav,audio/aiff,audio/flac" multiple hidden>
 <main>
   <div id="storeWarn"></div>
   <section class="view" id="v-library">
@@ -240,6 +240,7 @@ function renderColls(){
 function guessDance(name){for(const[re,d]of GUESS)if(re.test(name))return d;return ''}
 function probeDur(blob){return new Promise(res=>{const a=new Audio();const u=URL.createObjectURL(blob);const done=d=>{URL.revokeObjectURL(u);res(d||0)};a.preload='metadata';a.onloadedmetadata=()=>done(a.duration);a.onerror=()=>done(0);setTimeout(()=>done(0),8000);a.src=u})}
 async function importFiles(files){
+  const ok=files.filter(f=>/^audio\//.test(f.type)||/\.(mp3|m4a|aac|wav|aiff?|flac|caf)$/i.test(f.name));if(ok.length<files.length)toast('Skipped '+(files.length-ok.length)+' file(s) that are not audio');files=ok;if(!files.length)return;
   let n=0;for(const f of files){
     try{toast(`Importing ${++n} of ${files.length}…`);
       const buf=await f.arrayBuffer();const id=uid();
@@ -286,44 +287,71 @@ async function load(s,r){const b=await S.get('blobs',s.id);if(!b){toast('Audio f
 async function playSong(id,list){if(fin)stopFinal(true);const s=byId(id);if(!s)return;ctx=list||[id];au.loop=false;if(await load(s))au.play().catch(()=>{});render()}
 function toggle(){if(!au.src)return;au.paused?au.play().catch(()=>{}):au.pause()}
 function stopAll(){au.pause();au.removeAttribute('src');au.load();cur=null;fin=null;mode='song';updMini();render()}
-function setRate(r){rate=Math.min(2,Math.max(.5,Math.round(r*100)/100));applyRate();if(cur&&mode==='song'&&!fin){cur.speed=rate;saveSong(cur)}updPlayer();updMini()}
-
-// silent WAV for pauses so the sequence continues with the screen locked
-const silent={};
-function silentUrl(sec){if(silent[sec])return silent[sec];const sr=8000,n=sr*sec,b=new ArrayBuffer(44+n*2),v=new DataView(b);const w=(o,s)=>{for(let i=0;i<s.length;i++)v.setUint8(o+i,s.charCodeAt(i))};
-  w(0,'RIFF');v.setUint32(4,36+n*2,true);w(8,'WAVE');w(12,'fmt ');v.setUint32(16,16,true);v.setUint16(20,1,true);v.setUint16(22,1,true);v.setUint32(24,sr,true);v.setUint32(28,sr*2,true);v.setUint16(32,2,true);v.setUint16(34,16,true);w(36,'data');v.setUint32(40,n*2,true);
-  return silent[sec]=URL.createObjectURL(new Blob([b],{type:'audio/wav'}))}
+function setRate(r){rate=Math.min(2,Math.max(.5,Math.round(r*100)/100));applyRate();if(fin&&fin.seg)fin.seg.rate=rate;else if(cur&&mode==='song'){cur.speed=rate;saveSong(cur)}updPlayer();updMini()}
 
 au.addEventListener('ended',onEnded);
 function onEnded(){
-  if(fin){finAdvance();return}
+  if(fin){if(!fin.done)finish();return}
   if(au.loop)return;const i=ctx.indexOf(cur&&cur.id);if(i>-1&&i<ctx.length-1)playSong(ctx[i+1],ctx);else{updMini();updPlayer()}
 }
-au.addEventListener('timeupdate',()=>{
-  if(fin&&mode==='song'&&set.cut&&au.currentTime/(rate||1)>=set.cut){finAdvance();return}
-  updMini();updPlayer();if(fin)updFinRun()});
+au.addEventListener('timeupdate',()=>{if(fin&&fin.segs)finTick();updMini();updPlayer();if(fin)updFinRun()});
 for(const e of['play','pause'])au.addEventListener(e,()=>{updMini();updPlayer();if(fin)updFinRun()});
 
-/* ---------- finals ---------- */
+/* ---------- finals ----------
+   The whole final (songs, 5 s fades and pauses) is rendered into ONE audio file and played by one
+   audio element, so playback never has to restart between dances (iOS blocks that). The speed of each
+   segment is switched on the fly with playbackRate, which keeps the pitch. */
+const FADE=5;
 function pool(){return songs.filter(s=>!set.src||s.colls.includes(set.src))}
 function pick(d,not){const c=pool().filter(s=>s.dance===d);const c2=c.length>1&&not?c.filter(s=>s.id!==not):c;return c2.length?c2[Math.floor(Math.random()*c2.length)]:null}
 function say(t){if(!set.announce||!window.speechSynthesis)return;try{speechSynthesis.cancel();const u=new SpeechSynthesisUtterance(t);u.lang='en-GB';speechSynthesis.speak(u)}catch(e){}}
+async function decode(s,sr){const b=await S.get('blobs',s.id);if(!b)throw new Error('Audio file missing for '+s.title);
+  const C=window.OfflineAudioContext||window.webkitOfflineAudioContext;const c=new C(2,1,sr);
+  return await new Promise((res,rej)=>{const p=c.decodeAudioData(b.buf.slice(0),res,rej);if(p&&p.then)p.then(res,rej)})}
+async function buildFinal(onStep){
+  const items=fin.items,gap=Math.max(set.pause,1);
+  // pick a sample rate that keeps the rendered file under about 100 MB
+  const est=items.reduce((a,it)=>a+(set.cut?(set.cut+FADE)*it.song.speed:(it.song.dur||240)),0)+gap*2*(items.length-1);
+  const sr=[44100,32000,24000,22050].find(r=>est*r*4<=100e6)||16000;
+  const chunks=[],segs=[];let pos=0;
+  for(let i=0;i<items.length;i++){
+    onStep(i);const sp=items[i].song.speed||1;const buf=await decode(items[i].song,sr);
+    const L=buf.getChannelData(0),R=buf.numberOfChannels>1?buf.getChannelData(1):L;
+    const cutAt=set.cut?set.cut*sp:Infinity;const end=Math.min(buf.length,Math.round((set.cut?(set.cut+FADE)*sp:buf.duration)*sr));
+    const fs=Math.round(cutAt*sr),fl=Math.max(1,end-fs);const out=new Int16Array(end*2);
+    for(let n=0;n<end;n++){let g=1;if(n>=fs)g=Math.cos((n-fs)/fl*Math.PI/2);const l=Math.max(-1,Math.min(1,L[n]*g)),r=Math.max(-1,Math.min(1,R[n]*g));out[2*n]=l*32767;out[2*n+1]=r*32767}
+    chunks.push(out);segs.push({k:'song',i,start:pos/sr,end:(pos+end)/sr,rate:sp});pos+=end;
+    if(i<items.length-1){const nsp=items[i+1].song.speed||1;const n=Math.round(gap*nsp*sr);chunks.push(new Int16Array(n*2));segs.push({k:'pause',i:i+1,start:pos/sr,end:(pos+n)/sr,rate:nsp,real:set.pause});pos+=n}
+    await new Promise(r=>setTimeout(r,0))}
+  const h=new DataView(new ArrayBuffer(44)),w=(o,s)=>{for(let k=0;k<s.length;k++)h.setUint8(o+k,s.charCodeAt(k))},bytes=pos*4;
+  w(0,'RIFF');h.setUint32(4,36+bytes,true);w(8,'WAVE');w(12,'fmt ');h.setUint32(16,16,true);h.setUint16(20,1,true);h.setUint16(22,2,true);h.setUint32(24,sr,true);h.setUint32(28,sr*4,true);h.setUint16(32,4,true);h.setUint16(34,16,true);w(36,'data');h.setUint32(40,bytes,true);
+  return {url:URL.createObjectURL(new Blob([h,...chunks],{type:'audio/wav'})),segs}}
+async function prepare(seekSeg,offset){
+  const keep=fin;fin.preparing=0;fin.segs=null;fin.seg=null;renderFinals();
+  try{const r=await buildFinal(i=>{if(fin===keep){fin.preparing=i;updFinRun()}});if(fin!==keep){URL.revokeObjectURL(r.url);return}
+    if(fin.url)URL.revokeObjectURL(fin.url);fin.url=r.url;fin.segs=r.segs;fin.preparing=null;fin.lastSeg=-1;
+    if(curUrl){URL.revokeObjectURL(curUrl);curUrl=null}
+    au.loop=false;au.src=fin.url;const s=fin.segs[seekSeg||0];rate=s.rate;applyRate();
+    if(seekSeg||offset){const t=s.start+(offset||0);au.addEventListener('loadedmetadata',()=>{au.currentTime=t},{once:true})}
+    finTick(0);renderFinals();au.play().catch(()=>{toast('Tap play to start');updFinRun()})
+  }catch(e){toast('Could not prepare the final: '+(e.message||e));stopFinal()}}
 async function startFinal(){
   const items=DANCES[set.type].map(d=>({dance:d,song:pick(d)})).filter(x=>x.song);
   if(!items.length){toast('Tag some songs with these dances first');return}
-  const miss=DANCES[set.type].length-items.length;
-  au.loop=false;fin={items,idx:-1};if(miss)toast(`Skipping ${miss} dance${miss>1?'s':''} with no songs`);
-  await finPlay(0);
-}
-async function finPlay(i){fin.idx=i;const it=fin.items[i];say(it.dance);if(await load(it.song))au.play().catch(()=>{});renderFinals()}
-function finAdvance(){if(!fin||fin.lock)return;fin.lock=true;setTimeout(()=>{if(fin)fin.lock=false},400);
-  if(mode==='song'){if(fin.idx>=fin.items.length-1){finish();return}
-    if(set.pause>0){mode='pause';cur=null;rate=1;au.src=silentUrl(set.pause);applyRate();au.play().catch(()=>{});say('Next: '+fin.items[fin.idx+1].dance);mediaMeta();renderFinals();updMini();return}
-  }
-  finPlay(fin.idx+1)}
-function finish(){au.pause();fin.idx=fin.items.length;fin.done=true;mode='song';updMini();renderFinals();say('Final complete');toast('Final complete')}
-function stopFinal(quiet){fin=null;mode='song';if(!quiet){au.pause();cur=null;au.removeAttribute('src');au.load()}updMini();renderFinals()}
-async function reroll(i){const it=fin.items[i];const n=pick(it.dance,it.song.id);if(!n||n.id===it.song.id){toast('No other '+it.dance+' songs');return}it.song=n;if(i===fin.idx&&mode==='song'){await finPlay(i)}renderFinals()}
+  const miss=DANCES[set.type].length-items.length;if(miss)toast(`Skipping ${miss} dance${miss>1?'s':''} with no songs`);
+  if(cur&&!au.paused)au.pause();
+  fin={items,idx:0};mode='song';await prepare(0,0)}
+function segAt(t){const s=fin.segs;for(let k=0;k<s.length;k++)if(t<s[k].end)return k;return s.length-1}
+function finTick(t){if(!fin||!fin.segs||fin.done)return;const k=segAt(t??au.currentTime),s=fin.segs[k];fin.seg=s;
+  if(Math.abs(au.playbackRate-s.rate)>.001){rate=s.rate;applyRate()}
+  if(k!==fin.lastSeg){fin.lastSeg=k;mode=s.k==='song'?'song':'pause';fin.idx=s.k==='song'?s.i:s.i-1;cur=s.k==='song'?fin.items[s.i].song:null;rate=s.rate;
+    say(s.k==='song'?fin.items[s.i].dance:'Next: '+fin.items[s.i].dance);mediaMeta();renderFinals();updMini()}}
+function finAdvance(){if(!fin||!fin.segs||fin.done)return;const k=segAt(au.currentTime);if(k>=fin.segs.length-1){finish();return}
+  const s=fin.segs[k+1];au.currentTime=s.start+.01;finTick(s.start+.01)}
+function finish(){au.pause();fin.idx=fin.items.length;fin.done=true;fin.seg=null;mode='song';cur=null;updMini();renderFinals();say('Final complete');toast('Final complete')}
+function stopFinal(quiet){const f=fin;fin=null;mode='song';if(!quiet){au.pause();cur=null;au.removeAttribute('src');au.load()}if(f&&f.url)setTimeout(()=>URL.revokeObjectURL(f.url),1000);updMini();renderFinals()}
+async function reroll(i){if(!fin.segs)return;const it=fin.items[i];const n=pick(it.dance,it.song.id);if(!n||n.id===it.song.id){toast('No other '+it.dance+' songs');return}it.song=n;
+  const k=segAt(au.currentTime),s=fin.segs[k];const same=s.k==='song'&&s.i===i;au.pause();await prepare(k,same?0:(au.currentTime-s.start))}
 function renderFinals(){
   if(set.view!=='finals')return;
   const run=!!fin;$('#finSetup').hidden=run;
@@ -334,20 +362,21 @@ function renderFinals(){
     $('#pause').value=set.pause;$('#pauseV').textContent=set.pause?fmt(set.pause)+' min':'no pause';$('#cut').value=String(set.cut);$('#announce').checked=set.announce;
     const p=pool();$('#avail').innerHTML=DANCES[set.type].map((d,i)=>{const n=p.filter(s=>s.dance===d).length;return `<span>${i+1}. ${d}</span><span class="${n?'':'z'}">${n?n+' song'+(n>1?'s':''):'none'}</span>`}).join('');
     $('#finRun').innerHTML='';return}
-  const i=fin.idx,it=fin.items[i];
+  const i=fin.idx,busy=fin.preparing!=null;
   $('#finRun').innerHTML=`<div class="heat" id="heat"></div>
-  <div class="ctrl">${fin.done?'':`<button class="icon" id="fStop" aria-label="Stop final">${I.stop}</button><button class="icon play" id="fPlay" aria-label="Play or pause"></button><button class="icon" id="fNext" aria-label="Skip">${I.next}</button>`}</div>
+  <div class="ctrl">${fin.done||busy?'':`<button class="icon" id="fStop" aria-label="Stop final">${I.stop}</button><button class="icon play" id="fPlay" aria-label="Play or pause"></button><button class="icon" id="fNext" aria-label="Skip">${I.next}</button>`}</div>
   ${fin.done?'<div class="row" style="justify-content:center;margin-bottom:8px"><button class="btn" id="fAgain">New final</button><button class="btn ghost" id="fDone">Done</button></div>':''}
-  <ol class="order">${fin.items.map((x,k)=>`<li class="${k<i||fin.done||(k===i&&mode==='pause')?'done':''}${k===i&&!fin.done&&mode==='song'?' now':''}"><span class="num">${k+1}</span><span class="x"><b>${esc(x.dance)}</b><span>${esc(x.song.title)}${x.song.speed!==1?' · '+Math.round(x.song.speed*100)+'%':''}</span></span>${k>i||(k===i&&mode==='song'&&!fin.done)?`<button class="icon" data-reroll="${k}" aria-label="Pick another ${esc(x.dance)}">${I.shuffle}</button>`:''}</li>`).join('')}</ol>`;
+  <ol class="order">${fin.items.map((x,k)=>`<li class="${k<i||fin.done||(k===i&&mode==='pause')?'done':''}${k===i&&!fin.done&&!busy&&mode==='song'?' now':''}"><span class="num">${k+1}</span><span class="x"><b>${esc(x.dance)}</b><span>${esc(x.song.title)}${x.song.speed!==1?' · '+Math.round(x.song.speed*100)+'%':''}</span></span>${!busy&&!fin.done&&(k>i||(k===i&&mode==='song'))?`<button class="icon" data-reroll="${k}" aria-label="Pick another ${esc(x.dance)}">${I.shuffle}</button>`:''}</li>`).join('')}</ol>`;
   updFinRun();
 }
 function updFinRun(){const h=$('#heat');if(!h||!fin)return;const p=$('#fPlay');if(p)p.innerHTML=au.paused?I.play:I.pause;
+  if(fin.preparing!=null){h.innerHTML=`<div class="k">${set.type==='standard'?'Standard':'Latin'} final</div><div class="d" style="font-size:36px">Preparing…</div><div class="s">Loading dance ${fin.preparing+1} of ${fin.items.length}</div><div class="prog"><i style="width:${100*fin.preparing/fin.items.length}%"></i></div>`;return}
   if(fin.done){h.innerHTML=`<div class="k">${set.type==='standard'?'Standard':'Latin'} final</div><div class="d">Well danced</div><div class="s">All ${fin.items.length} dances complete.</div>`;return}
-  const it=fin.items[fin.idx];
-  if(mode==='pause'){const left=(au.duration||set.pause)-au.currentTime;const nx=fin.items[fin.idx+1];
-    h.innerHTML=`<div class="k">Pause · next up, dance ${fin.idx+2} of ${fin.items.length}</div><div class="count">${fmt(left)}</div><div class="d" style="font-size:32px">${esc(nx.dance)}</div><div class="prog"><i style="width:${100*au.currentTime/(au.duration||set.pause)}%"></i></div>`;return}
-  const el=au.currentTime/(rate||1),tot=set.cut?Math.min(set.cut,(au.duration||0)/(rate||1)||set.cut):(au.duration||0)/(rate||1);
-  h.innerHTML=`<div class="k">Dance ${fin.idx+1} of ${fin.items.length} · ${Math.round(rate*100)}% speed</div><div class="d">${esc(it.dance)}</div><div class="s">${esc(it.song.title)}</div><div class="prog"><i style="width:${tot?100*el/tot:0}%"></i></div><div class="time" style="color:inherit;opacity:.85;margin-top:6px"><span>${fmt(el)}</span><span>${fmt(tot)}</span></div>`}
+  const s=fin.seg;if(!s)return;const t=au.currentTime,len=(s.end-s.start)/s.rate,el=Math.max(0,(t-s.start)/s.rate);
+  if(s.k==='pause'){const nx=fin.items[s.i];
+    h.innerHTML=`<div class="k">Pause · next up, dance ${s.i+1} of ${fin.items.length}</div><div class="count">${fmt(len-el)}</div><div class="d" style="font-size:32px">${esc(nx.dance)}</div><div class="prog"><i style="width:${100*el/len}%"></i></div>`;return}
+  const it=fin.items[s.i],fading=set.cut&&el>=set.cut;
+  h.innerHTML=`<div class="k">Dance ${s.i+1} of ${fin.items.length} · ${Math.round(s.rate*100)}% speed${fading?' · fading out':''}</div><div class="d">${esc(it.dance)}</div><div class="s">${esc(it.song.title)}</div><div class="prog"><i style="width:${100*el/len}%"></i></div><div class="time" style="color:inherit;opacity:.85;margin-top:6px"><span>${fmt(el)}</span><span>${fmt(len)}</span></div>`}
 
 /* ---------- mini + full player ---------- */
 function updMini(){const m=$('#mini');const has=!!(cur||fin&&mode==='pause');m.hidden=!has||set.view==='finals'&&!!fin;if(!has)return;
@@ -356,7 +385,7 @@ function updMini(){const m=$('#mini');const has=!!(cur||fin&&mode==='pause');m.h
   $('#miniPlay').innerHTML=au.paused?I.play:I.pause;$('#miniBar').style.width=(au.duration?100*au.currentTime/au.duration:0)+'%'}
 function tempoLine(){if(!cur||!cur.mpm)return cur&&TEMPO[cur.dance]?`Competition tempo for ${cur.dance}: ${TEMPO[cur.dance][0]}–${TEMPO[cur.dance][1]} bars/min. Add the song's tempo under Edit to match it.`:'';
   const now=(cur.mpm*rate).toFixed(1).replace(/\.0$/,'');const t=TEMPO[cur.dance];return `${cur.mpm} → <b>${now} bars/min</b>`+(t?` · competition ${t[0]}–${t[1]}`:'')}
-function openPlayer(){if(fin&&mode==='pause'){show('finals');return}if(!cur)return;
+function openPlayer(){if(fin&&(mode==='pause'||fin.preparing!=null)){show('finals');return}if(!cur)return;
   const t=TEMPO[cur.dance];
   openSheet(`<div class="shead"><div><h2 id="pT"></h2><div class="note" id="pD"></div></div><button class="icon" data-close aria-label="Close">${I.close}</button></div>
   <div class="dial"><div class="pct" id="pPct"></div><div class="sub" id="pTempo"></div></div>
@@ -366,7 +395,7 @@ function openPlayer(){if(fin&&mode==='pause'){show('finals');return}if(!cur)retu
   <input type="range" id="pSeek" min="0" max="1000" value="0" aria-label="Position" style="margin-top:10px">
   <div class="time"><span id="pCur">0:00</span><span id="pDur">0:00</span></div>
   <div class="ctrl"><button class="icon" id="pBack" aria-label="Back 10 seconds">${I.back}</button><button class="icon play" id="pPlay" aria-label="Play or pause"></button><button class="icon" id="pFwd" aria-label="Forward 10 seconds">${I.fwd}</button><button class="icon" id="pLoop" aria-label="Repeat song">${I.loop}</button></div>
-  <p class="note" style="text-align:center">${fin?'Speed changes here apply to this final only.':'Your speed is saved for this song and used in finals.'}</p>`,'player');
+  <p class="note" style="text-align:center">${fin?'Speed changes here apply to this dance in this final only.':'Your speed is saved for this song and used in finals.'}</p>`,'player');
   $('#pRate').oninput=e=>setRate(e.target.value/100);
   for(const b of document.querySelectorAll('[data-r]'))b.onclick=()=>{const d=+b.dataset.r;setRate(d?rate+d/100:1)};
   if($('#pMatch'))$('#pMatch').onclick=()=>setRate((t[0]+t[1])/2/cur.mpm);
@@ -389,7 +418,7 @@ document.addEventListener('click',e=>{const t=e.target.closest('button');if(!t)r
   if(d.v)show(d.v);else if(d.play)playSong(d.play,libList().map(s=>s.id));else if(d.edit)editSong(d.edit);else if(d.d!==undefined){set.dance=d.d;saveSet();renderLib()}
   else if(d.open){set.libColl=d.open;show('library')}else if(d.cedit)editColl(d.cedit);else if('close' in d)closeSheet();
   else if(d.t){set.type=d.t;saveSet();renderFinals()}else if(d.reroll)reroll(+d.reroll);
-  else if(t.id==='fStop')stopFinal();else if(t.id==='fPlay')toggle();else if(t.id==='fNext')finAdvance();else if(t.id==='fAgain'){fin=null;startFinal()}else if(t.id==='fDone')stopFinal()});
+  else if(t.id==='fStop')stopFinal();else if(t.id==='fPlay')toggle();else if(t.id==='fNext')finAdvance();else if(t.id==='fAgain'){stopFinal(true);startFinal()}else if(t.id==='fDone')stopFinal()});
 $('#scrim').onclick=closeSheet;
 $('#importBtn').onclick=()=>$('#file').click();
 $('#file').onchange=e=>{const f=[...e.target.files];e.target.value='';if(f.length)importFiles(f)};
