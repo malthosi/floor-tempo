@@ -422,10 +422,15 @@ function libJump(dir){if(!cur)return;if(dir<0&&au.currentTime>3){au.currentTime=
 let posT=0;function mediaPos(){if(!('mediaSession' in navigator)||!navigator.mediaSession.setPositionState)return;const now=Date.now();if(now-posT<1000)return;posT=now;
   try{if(fin&&fin.seg){const s=fin.seg,len=(s.end-s.start)/s.rate;navigator.mediaSession.setPositionState({duration:len,position:Math.min(len,Math.max(0,(au.currentTime-s.start)/s.rate)),playbackRate:1})}
   else if(au.duration&&isFinite(au.duration))navigator.mediaSession.setPositionState({duration:au.duration,position:Math.min(au.duration,au.currentTime),playbackRate:au.playbackRate})}catch(e){}}
-if('mediaSession' in navigator){const ms=navigator.mediaSession;const h=(a,f)=>{try{ms.setActionHandler(a,f)}catch(e){}};
+/* iOS falls back to its own ±10 s buttons unless the track handlers are (re)registered once the element is
+   actually playing, so they are set again on every 'playing' event, after the metadata. */
+function mediaHandlers(){if(!('mediaSession' in navigator))return;const ms=navigator.mediaSession;const h=(a,f)=>{try{ms.setActionHandler(a,f)}catch(e){}};
+  h('seekbackward',null);h('seekforward',null);
   h('play',()=>au.play().catch(()=>{}));h('pause',()=>au.pause());h('stop',()=>{fin?stopFinal():au.pause()});
   h('nexttrack',()=>{fin?finJump(1):libJump(1)});h('previoustrack',()=>{fin?finJump(-1):libJump(-1)});
-  h('seekbackward',null);h('seekforward',null);
+  h('seekto',d=>{if(d.seekTime==null)return;if(fin&&fin.seg){const s=fin.seg;au.currentTime=Math.min(s.end-.05,s.start+d.seekTime*s.rate)}else au.currentTime=d.seekTime;posT=0;mediaPos()})}
+if('mediaSession' in navigator){const ms=navigator.mediaSession;mediaHandlers();
+  au.addEventListener('playing',()=>{mediaMeta();mediaHandlers()});au.addEventListener('loadedmetadata',mediaHandlers);
   au.addEventListener('timeupdate',mediaPos);au.addEventListener('play',()=>{ms.playbackState='playing';posT=0;mediaPos()});au.addEventListener('pause',()=>{ms.playbackState='paused'})}
 
 /* ---------- events ---------- */
